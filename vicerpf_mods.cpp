@@ -39,6 +39,8 @@ namespace {
 
 std::wstring g_dir;
 std::wstring g_gameDir;
+std::wstring g_nativeStockDir;  // R882: real stock path key, separate from launcher key
+std::wstring g_nativeStockRoot;
 FILE* g_log = nullptr;
 std::mutex g_lock;
 std::vector<std::pair<std::wstring, std::wstring>> g_mods;  // (path below the game folder, rebuilt file)
@@ -297,9 +299,14 @@ std::wstring normParts(const wchar_t* path) {
 // or open real host paths under the game folder (C:\Games\...\game\common.rpf).
 std::wstring belowGame(const wchar_t* path) {
     std::wstring out = normParts(path);
-    if (!g_gameDir.empty() && out.size() > g_gameDir.size() &&
-        out.compare(0, g_gameDir.size(), g_gameDir) == 0 && out[g_gameDir.size()] == kSep) {
-        out.erase(0, g_gameDir.size());
+    // A native LMB process can have the launcher's directory as g_gameDir.
+    // Resolve the explicit verified stock root before the launcher-relative key.
+    for (const auto* root : {&g_nativeStockDir, &g_gameDir}) {
+        if (!root->empty() && out.size() > root->size() &&
+            out.compare(0, root->size(), *root) == 0 && out[root->size()] == kSep) {
+            out.erase(0, root->size());
+            break;
+        }
     }
     return out;
 }
@@ -757,6 +764,29 @@ LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID b
     }
     const PatchHandle* known = findPatchHandle(h);
     PatchedFile* f = known ? known->file.load() : nullptr;
+    // R882: host handles opened outside the existing hooks can reach NtReadFile.
+    // Only try recovery for an explicit range intersecting a validated patch.
+    // For an unseen handle, require physical path, existing file identity, read-only
+    // permission, and synchronous I/O; never guess an unknown completion port.
+    static std::atomic<int> missed{0}, tracked{0};
+    if (!f && g_patching.load() && !g_nativeStockRoot.empty() && iosb && buf && at && at->QuadPart >= 0 && n) {
+        const uint64_t off = static_cast<uint64_t>(at->QuadPart);
+        for (auto& candidate : g_patched) {
+            if (!candidate->touched(off, n) || patchedFileOf(h) != candidate.get()) continue;
+            wchar_t actual[MAX_PATH * 4] = {};
+            const DWORD count = GetFinalPathNameByHandleW(h, actual, MAX_PATH * 4, FILE_NAME_OPENED | VOLUME_NAME_DOS);
+            std::wstring normalized = count > 0 && count < MAX_PATH * 4 ? lower(std::wstring(actual, count)) : L"";
+            if (normalized.compare(0, 4, L"\\\\?\\") == 0) normalized.erase(0, 4);
+            if (normalized != g_nativeStockRoot + candidate->path) continue;
+            if (isSync(h) && !canWrite(h) && rememberPatched(h, candidate.get(), nullptr, false)) {
+                f = candidate.get();
+                if (tracked.fetch_add(1) < 16) logf(L"R882 recovered native read handle %s at 0x%llX", f->path.c_str(), off);
+            } else if (missed.fetch_add(1) < 16) {
+                logf(L"R882 native read handle not recovered (async or unwritable access unknown) %s at 0x%llX", candidate->path.c_str(), off);
+            }
+            break;
+        }
+    }
     if (!f || !iosb || !buf) return g_read(h, ev, apc, ctx, iosb, buf, n, at, key);
     std::unique_lock<std::mutex> position;
     const bool atPosition = !at || at->QuadPart < 0;
@@ -765,6 +795,9 @@ LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID b
     LARGE_INTEGER from{};
     from.QuadPart = static_cast<LONGLONG>(off);
     if (atPosition && isSync(h)) at = &from;  // read where we looked for patches, also when the game moves the position meanwhile
+    static std::atomic<int> nativeReads{0};
+    if (!g_nativeStockRoot.empty() && nativeReads.fetch_add(1) < 64)
+        logf(L"R882 native read %s 0x%llX +0x%lX target=%d", f->path.c_str(), off, n, f->touched(off, n) ? 1 : 0);
     if (!f->touched(off, n)) return g_read(h, ev, apc, ctx, iosb, buf, n, at, key);
     if (patchedFileOf(h) != f) {
         forgetPatched(h);
@@ -1765,7 +1798,10 @@ void hookFiles() {
         hook(reinterpret_cast<void*>(GetProcAddress(kb, "CloseHandle")), reinterpret_cast<void*>(&hkClose), &g_close, L"CloseHandle");
         hook(reinterpret_cast<void*>(GetProcAddress(kb, "ReOpenFile")), reinterpret_cast<void*>(&hkReOpen), &g_reopen, L"ReOpenFile");
         void* windows = reinterpret_cast<void*>(GetProcAddress(kb, "CreateFileW"));
-        if (g_mappedFirst && windows != slotted(g_slotW)) hook(windows, reinterpret_cast<void*>(&hkWindowsCreateW), &g_windowsCreateW, L"Windows' CreateFileW");
+        if ((g_mappedFirst || (!g_nativeStockDir.empty() && !g_patched.empty())) && windows != slotted(g_slotW))
+            hook(windows, reinterpret_cast<void*>(&hkWindowsCreateW), &g_windowsCreateW, L"Windows' CreateFileW");
+        else if (!g_nativeStockDir.empty() && windows == slotted(g_slotW))
+            logf(L"R882 native Windows CreateFileW already covered by title hook");
         g_patching.store(patching && read);
         if (!g_patched.empty() && !g_patching.load()) logf(L"patches turned off: a Windows function they need was not found or hooked");
     }
@@ -1871,7 +1907,10 @@ void install(uint8_t* base, bool bound = false) {
             DWORD attr = GetFileAttributesW((candidate + kSep + L"data.rpf").c_str());
             if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
                 g_gameFolder = candidate;
+                g_nativeStockDir = normParts(candidate.c_str());
+                g_nativeStockRoot = lower(candidate);
                 logf(L"R876 native stock root: %s", g_gameFolder.c_str());
+                logf(L"R882 native stock path key: %s", g_nativeStockDir.c_str());
             }
         }
     }
