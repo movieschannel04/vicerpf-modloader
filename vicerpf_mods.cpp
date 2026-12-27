@@ -755,6 +755,29 @@ void remember(HANDLE h, const wchar_t* mod) {
     g_nHandles.store(count + 1);
 }
 
+// R883: audited physical ranges within the known data.rpf build.
+ // Overflow-safe overlap; independent log budgets for each resource and tracked/untracked.
+bool r883Overlap(uint64_t off, uint64_t n, uint64_t begin, uint64_t length) {
+    if (!n || !length) return false;
+    return off <= begin ? n > begin - off : length > off - begin;
+}
+unsigned r883Resource(uint64_t off, uint64_t n) {
+    return (r883Overlap(off, n, 0x1B83000ull, 19904ull) ? 1u : 0u)
+        | (r883Overlap(off, n, 0x19BE000ull, 1343312ull) ? 2u : 0u);
+}
+void r883Trace(PatchedFile* file, uint64_t off, ULONG n, bool tracked) {
+    if (!file || g_nativeStockRoot.empty() || file->path != L"\\data.rpf") return;
+    unsigned mask = r883Resource(off, n);
+    static std::atomic<unsigned> settings[2]{}, global[2]{}, patchHits[2]{};
+    const unsigned i = tracked ? 1u : 0u;
+    if ((mask & 1u) && settings[i].fetch_add(1) < 128)
+        logf(L"R883 Settings read 0x%llX +0x%lX tracked=%d target=%d", off, n, tracked ? 1 : 0, file->touched(off,n) ? 1 : 0);
+    if ((mask & 2u) && global[i].fetch_add(1) < 128)
+        logf(L"R883 Global read 0x%llX +0x%lX tracked=%d target=%d", off, n, tracked ? 1 : 0, file->touched(off,n) ? 1 : 0);
+    if (file->touched(off,n) && patchHits[i].fetch_add(1) < 128)
+        logf(L"R883 patch intersection 0x%llX +0x%lX tracked=%d", off, n, tracked ? 1 : 0);
+}
+
 LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID buf, ULONG n, PLARGE_INTEGER at, PULONG key) {
     int count = g_nHandles.load();
     for (int i = 0; i < count; i++) {
@@ -787,6 +810,12 @@ LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID b
             break;
         }
     }
+    // Observe an explicit untracked read only when it overlaps these audited ranges.
+    // No new handle is registered, no I/O completion behavior is altered here.
+    if (!f && g_patching.load() && !g_nativeStockRoot.empty() && at && at->QuadPart >= 0 &&
+        r883Resource(static_cast<uint64_t>(at->QuadPart), n)) {
+        r883Trace(patchedFileOf(h), static_cast<uint64_t>(at->QuadPart), n, false);
+    }
     if (!f || !iosb || !buf) return g_read(h, ev, apc, ctx, iosb, buf, n, at, key);
     std::unique_lock<std::mutex> position;
     const bool atPosition = !at || at->QuadPart < 0;
@@ -798,6 +827,7 @@ LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID b
     static std::atomic<int> nativeReads{0};
     if (!g_nativeStockRoot.empty() && nativeReads.fetch_add(1) < 64)
         logf(L"R882 native read %s 0x%llX +0x%lX target=%d", f->path.c_str(), off, n, f->touched(off, n) ? 1 : 0);
+    r883Trace(f, off, n, true);
     if (!f->touched(off, n)) return g_read(h, ev, apc, ctx, iosb, buf, n, at, key);
     if (patchedFileOf(h) != f) {
         forgetPatched(h);
