@@ -1,0 +1,49 @@
+name: Build ViceRPF R8.8.5
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact candidate and fixture
+        shell: pwsh
+        run: |
+          python -c "import hashlib,pathlib; h=lambda p:hashlib.sha256(pathlib.Path(p).read_bytes().replace(bytes([13,10]),bytes([10]))).hexdigest(); assert h('vicerpf_mods.cpp')=='5df222939ff573823e7455d6d0a17b9eb80aa17b7df306d058111463b417593c'; assert h('r885_windows_fixture.cpp')=='1eaecb42e75b38ee6c0c906b53cf56074dea9541f249230f69028fa42adb9ffa'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build DLL
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --target vicerpf_mods
+      - name: Build and run private COW fixture
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path r885-fixture-build-src | Out-Null
+          Copy-Item r885_windows_fixture.cpp r885-fixture-build-src/
+          @"
+          cmake_minimum_required(VERSION 3.21)
+          project(r885_fixture CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          add_executable(r885_fixture r885_windows_fixture.cpp)
+          "@ | Set-Content -Encoding ascii r885-fixture-build-src/CMakeLists.txt
+          cmake -S r885-fixture-build-src -B r885-fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build r885-fixture-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & '.\r885-fixture-build\Release\r885_fixture.exe' | Tee-Object -FilePath R885_FIXTURE_RESULT.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package verified candidate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifact | Out-Null
+          Copy-Item build/Release/vicerpf_mods.dll, LICENSE, THIRD_PARTY_NOTICES.md, R885_FIXTURE_RESULT.txt artifact/
+          $sha = (Get-FileHash artifact/vicerpf_mods.dll -Algorithm SHA256).Hash.ToLower()
+          "Hash : $sha" | Set-Content -Encoding ascii artifact/SHA256.txt
+          git rev-parse HEAD | Set-Content -Encoding ascii artifact/BUILD_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ViceRPF-R885-Windows-x64
+          path: artifact/
+          if-no-files-found: error
