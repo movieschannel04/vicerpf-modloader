@@ -1860,6 +1860,21 @@ void install(uint8_t* base, bool bound = false) {
         logf(L"MinHook did not start");
         return;
     }
+    // R876: explicit stock archive root for native launchers, read-only validation.
+    if (g_gameFolder.empty() && !g_mappedFirst) {
+        wchar_t root[MAX_PATH * 4] = {};
+        DWORD n = GetPrivateProfileStringW(L"Native", L"GameFolder", L"", root,
+            MAX_PATH * 4, (g_dir + kSep + L"vicerpf-native.ini").c_str());
+        if (n > 3 && n < MAX_PATH * 4 - 2 && root[1] == L':' && root[2] == kSep) {
+            std::wstring candidate(root, n);
+            while (candidate.size() > 3 && candidate.back() == kSep) candidate.pop_back();
+            DWORD attr = GetFileAttributesW((candidate + kSep + L"data.rpf").c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                g_gameFolder = candidate;
+                logf(L"R876 native stock root: %s", g_gameFolder.c_str());
+            }
+        }
+    }
     if (g_index.load()) findPatches();
     hookDevices(base);
     hookStreams(base);
