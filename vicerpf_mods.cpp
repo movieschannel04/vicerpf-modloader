@@ -778,6 +778,114 @@ void r883Trace(PatchedFile* file, uint64_t off, ULONG n, bool tracked) {
         logf(L"R883 patch intersection 0x%llX +0x%lX tracked=%d", off, n, tracked ? 1 : 0);
 }
 
+// R885: experimental mapped-view backend for the verified single Settings patch.
+// Scope: native stock data.rpf only, no writes to a backing file or other process.
+// A private copy-on-write view is modified before the mapping call returns.
+constexpr uint64_t kR885Offset = 0x1B83010ull;
+constexpr uint64_t kR885Length = 0x4586ull;
+bool r885FullyInView(uint64_t offset, uint64_t size, uint64_t start, uint64_t length) {
+    return length && start >= offset && start - offset <= size && length <= size - (start - offset);
+}
+#ifdef _MSC_VER
+// Separate leaf routine: do not put C++ objects requiring unwinding inside SEH.
+bool r885Copy(void* dst, const void* src, size_t length) {
+    __try { memcpy(dst, src, length); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#else
+// Fail closed on toolchains without the guarded copy implementation.
+bool r885Copy(void*, const void*, size_t) { return false; }
+#endif
+
+enum class R885Result { Unsupported, Fingerprint, Protection, Applied, CopyFailed, RestoreFailed };
+R885Result r885Apply(void* base, uint64_t off, uint64_t size, const Patch& p) {
+    if (!base || !r885FullyInView(off, size, p.head.offset, p.head.length) ||
+        p.head.length != kR885Length || p.head.offset != kR885Offset ||
+        p.bytes.size() != p.head.length) return R885Result::Unsupported;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(base);
+    const uint64_t delta = p.head.offset - off;
+    if (delta > UINTPTR_MAX - address || p.head.length > UINTPTR_MAX - address - delta)
+        return R885Result::Unsupported;
+    auto* at = reinterpret_cast<uint8_t*>(address + static_cast<uintptr_t>(delta));
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(at, &mbi, sizeof mbi) ||
+        mbi.AllocationBase != base || mbi.State != MEM_COMMIT || mbi.Type != MEM_MAPPED ||
+        mbi.Protect != PAGE_READONLY || reinterpret_cast<uintptr_t>(mbi.BaseAddress) > reinterpret_cast<uintptr_t>(at) ||
+        !r885FullyInView(reinterpret_cast<uintptr_t>(mbi.BaseAddress), mbi.RegionSize,
+                         reinterpret_cast<uintptr_t>(at), p.head.length))
+        return R885Result::Unsupported;
+    // Fixed-size stack buffer: no allocations or exceptions in the mapping hook.
+    uint8_t stock[kR885Length];
+    if (!r885Copy(stock, at, p.head.length) || fnv1a(stock, p.head.length) != p.head.stock)
+        return R885Result::Fingerprint;
+    DWORD old = 0;
+    // Never PAGE_READWRITE: only private COW pages, never writable file-backed pages.
+    if (!VirtualProtect(at, p.head.length, PAGE_WRITECOPY, &old))
+        return R885Result::Protection;
+    DWORD discard = 0;
+    if (old != PAGE_READONLY) {
+        return VirtualProtect(at, p.head.length, old, &discard) ?
+            R885Result::Unsupported : R885Result::RestoreFailed;
+    }
+    const bool copied = r885Copy(at, p.bytes.data(), p.head.length);
+    const bool recovered = copied || r885Copy(at, stock, p.head.length);
+    const bool restored = VirtualProtect(at, p.head.length, old, &discard) != FALSE;
+    if (!restored || !recovered) return R885Result::RestoreFailed;
+    return copied ? R885Result::Applied : R885Result::CopyFailed;
+}
+
+using R885Map = LONG(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T,
+                            PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
+using R885MappedName = DWORD(WINAPI*)(HANDLE, LPVOID, LPWSTR, DWORD);
+R885Map g_r885Map = nullptr;
+using R885Unmap = LONG(NTAPI*)(HANDLE, PVOID);
+R885Unmap g_r885Unmap = nullptr;
+R885MappedName g_r885MappedName = nullptr;
+std::wstring g_r885StockNt;
+const Patch* g_r885Settings = nullptr;
+std::atomic<bool> g_r885Enabled{false};
+
+LONG NTAPI hkR885Map(HANDLE section, HANDLE process, PVOID* base, ULONG_PTR zeroBits,
+                    SIZE_T commit, PLARGE_INTEGER at, PSIZE_T size, ULONG inherit,
+                    ULONG alloc, ULONG protect) {
+    // No modifications to fixed-address, executable, writable, shared-child or remote views.
+    const bool eligible = g_r885Enabled.load() && g_patching.load() &&
+        process == GetCurrentProcess() && base && !*base && size &&
+        protect == PAGE_READONLY && inherit == 2 && alloc == 0;
+    LONG status = g_r885Map(section, process, base, zeroBits, commit,
+                                 at, size, inherit, alloc, protect);
+    if (!eligible || status < 0 || !*base || !*size || (at && at->QuadPart < 0)) return status;
+    const uint64_t off = at ? static_cast<uint64_t>(at->QuadPart) : 0;
+    const DWORD last = GetLastError();
+    wchar_t path[MAX_PATH * 4] = {};
+    const DWORD count = g_r885MappedName(GetCurrentProcess(), *base, path, MAX_PATH * 4);
+    if (count && count < MAX_PATH * 4 && _wcsicmp(path, g_r885StockNt.c_str()) == 0) {
+        static std::atomic<unsigned> mapped{0};
+        const bool hit = r883Overlap(off, *size, kR885Offset, kR885Length);
+        if (hit || mapped.fetch_add(1) < 64)
+            logf(L"R885 stock map 0x%llX +0x%llX Settings=%d", off, static_cast<uint64_t>(*size), hit ? 1 : 0);
+        if (hit) {
+            const auto result = r885Apply(*base, off, *size, *g_r885Settings);
+            logf(L"R885 mapped Settings %s (%d)", result == R885Result::Applied ? L"APPLIED" : L"HOLD", static_cast<int>(result));
+            if (result == R885Result::RestoreFailed) {
+                // No backing-file writes. Do not expose an incomplete newly created
+                // view if it can be unmapped. Disable further attempts regardless.
+                g_r885Enabled.store(false);
+                if (g_r885Unmap(process, *base) >= 0) {
+                    *base = nullptr;
+                    *size = 0;
+                    status = kNoMemory;
+                    logf(L"R885 mapped backend disabled: unsafe private view discarded");
+                } else {
+                    logf(L"R885 mapped backend disabled: unmap failed; restart required");
+                }
+            }
+        }
+    }
+    SetLastError(last);
+    return status;
+}
+
 LONG NTAPI hkRead(HANDLE h, HANDLE ev, void* apc, void* ctx, void* iosb, PVOID buf, ULONG n, PLARGE_INTEGER at, PULONG key) {
     int count = g_nHandles.load();
     for (int i = 0; i < count; i++) {
@@ -1801,6 +1909,50 @@ void* slotted(DWORD rva) {
     return rva ? *reinterpret_cast<void**>(g_base + rva) : nullptr;
 }
 
+
+// Resolve the real file's NT name before the view hook is enabled. Require the exact
+// Settings packet and original file identity already accepted by findPatches().
+void hookR885Mapping(HMODULE nt) {
+    if (g_nativeStockRoot.empty() || !g_patching.load()) return;
+#ifndef _MSC_VER
+    logf(L"R885 mapped backend HOLD: guarded copy unavailable");
+    return;
+#endif
+    PatchedFile* data = nullptr;
+    for (auto& f : g_patched)
+        if (f->path == L"\\data.rpf") data = f.get();
+    if (!data) return;
+    const Patch* patch = nullptr;
+    for (const auto& p : data->patches)
+        if (p->head.offset == kR885Offset && p->head.length == kR885Length &&
+            p->head.fileSize == data->size && p->bytes.size() == kR885Length)
+            patch = p.get();
+    if (!patch) { logf(L"R885 mapped backend HOLD: verified Settings packet absent"); return; }
+    HMODULE kb = GetModuleHandleW(L"kernel32.dll");
+    g_r885MappedName = reinterpret_cast<R885MappedName>(GetProcAddress(kb, "K32GetMappedFileNameW"));
+    g_r885Unmap = reinterpret_cast<R885Unmap>(GetProcAddress(nt, "NtUnmapViewOfSection"));
+    if (!g_r885MappedName || !g_r885Unmap) { logf(L"R885 mapped backend HOLD: mapping API unavailable"); return; }
+    const std::wstring stock = g_nativeStockRoot + data->path;
+    HANDLE h = CreateFileW(stock.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    wchar_t path[MAX_PATH * 4] = {};
+    const DWORD count = GetFinalPathNameByHandleW(h, path, MAX_PATH * 4, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    const bool identity = patchedFileOf(h) == data;
+    CloseHandle(h);
+    if (!identity || !count || count >= MAX_PATH * 4) {
+        logf(L"R885 mapped backend HOLD: stock identity/path unknown");
+        return;
+    }
+    g_r885StockNt.assign(path, count);
+    g_r885Settings = patch;
+    if (hook(reinterpret_cast<void*>(GetProcAddress(nt, "NtMapViewOfSection")),
+             reinterpret_cast<void*>(&hkR885Map), &g_r885Map, L"R885 NtMapViewOfSection")) {
+        g_r885Enabled.store(true);
+        logf(L"R885 mapped backend ready (private COW Settings only): %s", g_r885StockNt.c_str());
+    }
+}
+
 void hookFiles() {
     if (g_filesHooked.exchange(true)) return;
     hook(slotted(g_slotW), reinterpret_cast<void*>(&hkCreateW), &g_createW, L"CreateFileW");
@@ -1833,6 +1985,7 @@ void hookFiles() {
         else if (!g_nativeStockDir.empty() && windows == slotted(g_slotW))
             logf(L"R882 native Windows CreateFileW already covered by title hook");
         g_patching.store(patching && read);
+        hookR885Mapping(nt);
         if (!g_patched.empty() && !g_patching.load()) logf(L"patches turned off: a Windows function they need was not found or hooked");
     }
 }
