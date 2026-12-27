@@ -1,0 +1,49 @@
+name: Build ViceRPF R8.7.3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure Windows x64
+        run: cmake -S . -B build -A x64
+
+      - name: Compile Release DLL
+        run: cmake --build build --config Release
+
+      - name: Prepare DLL package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dll = Get-ChildItem build -Recurse -Filter vicerpf_mods.dll |
+            Select-Object -First 1
+
+          if (-not $dll) {
+            throw "ViceRPF DLL not found"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item $dll.FullName dist/
+          Copy-Item LICENSE dist/
+          Copy-Item THIRD_PARTY_NOTICES.md dist/
+          Get-FileHash dist/vicerpf_mods.dll -Algorithm SHA256 |
+            Format-List | Out-File dist/SHA256.txt
+          git rev-parse HEAD | Out-File dist/BUILD_COMMIT.txt
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: ViceRPF-R873-Windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
